@@ -342,20 +342,6 @@ module.exports = class ClaudeToSiYuan extends Plugin {
     return this.config.claudeConfigDir || '.claude';
   }
 
-  /**
-   * Execute a Node.js script file asynchronously via child_process.exec.
-   * Returns a Promise that resolves with stdout.
-   */
-  execNodeAsync(scriptPath) {
-    return new Promise((resolve, reject) => {
-      const { exec } = require('child_process');
-      exec(`node "${scriptPath}"`, { encoding: 'utf8', timeout: 10000 }, (err, stdout) => {
-        if (err) reject(err);
-        else resolve(stdout.trim());
-      });
-    });
-  }
-
   // ── Hook management ─────────────────────────────────────────────
 
   async getHookScriptPath() {
@@ -379,7 +365,53 @@ module.exports = class ClaudeToSiYuan extends Plugin {
   }
 
   /**
-   * Install the Claude Code Stop hook (async, non-blocking)
+   * Resolve a `node` executable path usable by Claude Code's hook command.
+   * SiYuan (a GUI app) does not inherit the login-shell PATH, so a bare
+   * `node` in the hook command may fail. We try to find an absolute path;
+   * if none is found we fall back to bare `node` (Claude Code itself runs
+   * in a shell that usually has node on PATH).
+   */
+  resolveNodePath() {
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+
+    // 1. The node running SiYuan's Electron process, if it's a real node.
+    try {
+      const exe = process.execPath;
+      if (exe && /\bnode(\.exe)?$/i.test(exe) && fs.existsSync(exe)) return exe;
+    } catch (_) {}
+
+    // 2. Common install locations across nvm / homebrew / fnm / volta / system.
+    const home = os.homedir();
+    const candidates = [
+      path.join(home, '.local', 'bin', 'node'),
+      '/usr/local/bin/node',
+      '/opt/homebrew/bin/node',
+      '/usr/bin/node',
+      path.join(home, '.volta', 'bin', 'node'),
+    ];
+    // nvm: pick the newest version directory that has bin/node
+    try {
+      const nvmVersions = path.join(home, '.nvm', 'versions', 'node');
+      if (fs.existsSync(nvmVersions)) {
+        const dirs = fs.readdirSync(nvmVersions).sort().reverse();
+        for (const d of dirs) candidates.push(path.join(nvmVersions, d, 'bin', 'node'));
+      }
+    } catch (_) {}
+
+    for (const c of candidates) {
+      try { if (fs.existsSync(c)) return c; } catch (_) {}
+    }
+
+    // 3. Give up on an absolute path; rely on PATH at hook-run time.
+    return 'node';
+  }
+
+  /**
+   * Install the Claude Code Stop hook by editing settings.json directly.
+   * Runs in Electron's Node context — no `node` subprocess, so it does not
+   * depend on the GUI process's PATH.
    */
   async doInstallHook() {
     const hookPath = await this.getHookScriptPath();
@@ -391,44 +423,37 @@ module.exports = class ClaudeToSiYuan extends Plugin {
     const fs = require('fs');
     const path = require('path');
     const os = require('os');
-    const tmpScript = path.join(os.tmpdir(), 'claude-siyuan-install.js');
 
-    fs.writeFileSync(tmpScript, `
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
-const settingsPath = path.join(os.homedir(), '${claudeDir}', 'settings.json');
-const hookCommand = 'node "${normalizedPath}"';
-let settings = {};
-try {
-  if (fs.existsSync(settingsPath)) {
-    settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-  }
-} catch(e) { settings = {}; }
-if (!settings.hooks) settings.hooks = {};
-if (!settings.hooks.Stop) settings.hooks.Stop = [];
-const exists = settings.hooks.Stop.some(entry =>
-  entry.hooks && entry.hooks.some(h => h.command && h.command.includes('claude-to-siyuan'))
-);
-if (!exists) {
-  settings.hooks.Stop.push({
-    hooks: [{ type: 'command', command: hookCommand, timeout: 30 }]
-  });
-  const dir = path.dirname(settingsPath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-}
-`, 'utf8');
+    const settingsPath = path.join(os.homedir(), claudeDir, 'settings.json');
+    const nodeExe = this.resolveNodePath();
+    const nodeArg = nodeExe.includes(' ') ? `"${nodeExe}"` : nodeExe;
+    const hookCommand = `${nodeArg} "${normalizedPath}"`;
 
+    let settings = {};
     try {
-      await this.execNodeAsync(tmpScript);
-    } finally {
-      try { fs.unlinkSync(tmpScript); } catch (_) {}
-    }
+      if (fs.existsSync(settingsPath)) {
+        settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      }
+    } catch (_) { settings = {}; }
+
+    if (!settings.hooks) settings.hooks = {};
+    if (!settings.hooks.Stop) settings.hooks.Stop = [];
+
+    // Remove any stale claude-to-siyuan entries, then add the current one.
+    settings.hooks.Stop = settings.hooks.Stop.filter(entry =>
+      !(entry.hooks && entry.hooks.some(h => h.command && h.command.includes('claude-to-siyuan')))
+    );
+    settings.hooks.Stop.push({
+      hooks: [{ type: 'command', command: hookCommand, timeout: 30 }],
+    });
+
+    const dir = path.dirname(settingsPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
   }
 
   /**
-   * Uninstall the Claude Code Stop hook (async, non-blocking)
+   * Uninstall the Claude Code Stop hook by editing settings.json directly.
    */
   async doUninstallHook() {
     const claudeDir = this.getClaudeDir();
@@ -436,31 +461,22 @@ if (!exists) {
     const fs = require('fs');
     const path = require('path');
     const os = require('os');
-    const tmpScript = path.join(os.tmpdir(), 'claude-siyuan-uninstall.js');
 
-    fs.writeFileSync(tmpScript, `
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
-const settingsPath = path.join(os.homedir(), '${claudeDir}', 'settings.json');
-let settings = {};
-try {
-  settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-} catch(e) { process.exit(0); }
-if (settings.hooks && settings.hooks.Stop) {
-  settings.hooks.Stop = settings.hooks.Stop.filter(entry =>
-    !(entry.hooks && entry.hooks.some(h => h.command && h.command.includes('claude-to-siyuan')))
-  );
-  if (settings.hooks.Stop.length === 0) delete settings.hooks.Stop;
-  if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-}
-`, 'utf8');
+    const settingsPath = path.join(os.homedir(), claudeDir, 'settings.json');
+    if (!fs.existsSync(settingsPath)) return;
 
+    let settings;
     try {
-      await this.execNodeAsync(tmpScript);
-    } finally {
-      try { fs.unlinkSync(tmpScript); } catch (_) {}
+      settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    } catch (_) { return; }
+
+    if (settings.hooks && settings.hooks.Stop) {
+      settings.hooks.Stop = settings.hooks.Stop.filter(entry =>
+        !(entry.hooks && entry.hooks.some(h => h.command && h.command.includes('claude-to-siyuan')))
+      );
+      if (settings.hooks.Stop.length === 0) delete settings.hooks.Stop;
+      if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+      fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
     }
   }
 
